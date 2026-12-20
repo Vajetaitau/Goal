@@ -1,4 +1,8 @@
 <Solution>
+  <Project Path="Goal.Core/Goal.Core.csproj" />
+  <Project Path="Goal.Checks/Goal.Checks.csproj" />
+  <Project Path="Goal.UIChecks/Goal.UIChecks.csproj" />
+  <Project Path="Goal.iOS/Goal.iOS.csproj" />
   <Project Path="Goal.UI/Goal.UI.csproj" />
   <Project Path="Goal.Android/Goal.Android.csproj" />
   <Project Path="Goal.Desktop/Goal.Desktop.csproj" />

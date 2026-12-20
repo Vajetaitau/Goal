@@ -10,4 +10,12 @@ public class AndroidApplication : AvaloniaAndroidApplication<global::Goal.UI.App
         : base(javaReference, transfer)
     {
     }
+
+    public override void OnCreate()
+    {
+        var dataDirectory = Path.Combine(FilesDir!.AbsolutePath, "goal");
+        global::Goal.UI.AppServices.Configure(
+            new AndroidApiKeyStore(this), dataDirectory, new AndroidGenerationLifetime(this));
+        base.OnCreate();
+    }
 }

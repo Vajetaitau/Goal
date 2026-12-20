@@ -18,12 +18,15 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
   AVALONIA_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_USE_MSBUILD_SERVER: '0'
 
 jobs:
   build:
-    name: Build standalone Android test APK
+    name: Verify and build Android app
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      signed: ${{ steps.signing.outputs.prepared }}
 
     steps:
       - name: Check out source
@@ -35,6 +38,16 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+
+      - name: Verify quiz generation, storage and book recovery
+        run: |
+          dotnet build Goal.Checks/Goal.Checks.csproj -c Release -m:1 --disable-build-servers -p:UseSharedCompilation=false
+          dotnet Goal.Checks/bin/Release/net11.0/Goal.Checks.dll
+
+      - name: Verify native mobile UI
+        run: |
+          dotnet build Goal.UIChecks/Goal.UIChecks.csproj -c Release -m:1 --disable-build-servers -p:UseSharedCompilation=false
+          dotnet Goal.UIChecks/bin/Release/net11.0/Goal.UIChecks.dll "$RUNNER_TEMP/goal-ui-checks"
 
       - name: Install the pinned Android workload
         run: dotnet workload install android --version 11.0.101.1
@@ -51,24 +64,59 @@ jobs:
       - name: Build the shared desktop entry point
         run: dotnet build Goal.Desktop/Goal.Desktop.csproj -c Release
 
-      - name: Build and sign the Android APK
+      - name: Prepare persistent Android signing
+        id: signing
+        if: github.event_name != 'pull_request'
+        env:
+          GOAL_SIGNING_KEYSTORE: ${{ secrets.GOAL_SIGNING_KEYSTORE }}
+          GOAL_SIGNING_PASSWORD: ${{ secrets.GOAL_SIGNING_PASSWORD }}
         run: |
+          set -euo pipefail
+          if [[ -z "$GOAL_SIGNING_KEYSTORE" && -z "$GOAL_SIGNING_PASSWORD" ]]; then
+            echo 'prepared=false' >> "$GITHUB_OUTPUT"
+            echo 'Signing credentials are not configured. This run verifies a test APK but does not publish an update.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test -n "$GOAL_SIGNING_KEYSTORE" || { echo 'Missing GOAL_SIGNING_KEYSTORE repository secret.' >&2; exit 1; }
+          test -n "$GOAL_SIGNING_PASSWORD" || { echo 'Missing GOAL_SIGNING_PASSWORD repository secret.' >&2; exit 1; }
+          umask 077
+          printf '%s' "$GOAL_SIGNING_KEYSTORE" | base64 --decode > "$RUNNER_TEMP/goal-signing.jks"
+          echo 'prepared=true' >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign the Android APK
+        env:
+          GOAL_SIGNING_PASSWORD: ${{ secrets.GOAL_SIGNING_PASSWORD }}
+          GOAL_HAS_SIGNING_KEY: ${{ steps.signing.outputs.prepared }}
+        run: |
+          set -euo pipefail
+          signing=()
+          if [[ "$GOAL_HAS_SIGNING_KEY" == 'true' ]]; then
+            signing=(-p:AndroidKeyStore=true
+              "-p:AndroidSigningKeyStore=$RUNNER_TEMP/goal-signing.jks"
+              -p:AndroidSigningKeyAlias=goal
+              -p:AndroidSigningKeyPass=env:GOAL_SIGNING_PASSWORD
+              -p:AndroidSigningStorePass=env:GOAL_SIGNING_PASSWORD)
+          fi
           dotnet build Goal.Android/Goal.Android.csproj \
-            -c Debug \
+            -c Release -m:1 --disable-build-servers \
             -t:SignAndroidPackage \
             -r android-arm64 \
             -p:EmbedAssembliesIntoApk=true \
             -p:AndroidPackageFormats=apk \
             -p:ApplicationVersion="$GITHUB_RUN_NUMBER" \
-            -p:ApplicationDisplayVersion="0.1.$GITHUB_RUN_NUMBER" \
+            -p:ApplicationDisplayVersion="1.0.$GITHUB_RUN_NUMBER" \
             -p:AndroidSdkDirectory="$RUNNER_TEMP/android-sdk" \
-            -p:JavaSdkDirectory="$RUNNER_TEMP/jdk"
+            -p:JavaSdkDirectory="$RUNNER_TEMP/jdk" "${signing[@]}"
+
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/goal-signing.jks"
 
       - name: Collect and verify the APK
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -d '' apks < <(find Goal.Android/bin/Debug -type f -name '*-Signed.apk' -print0)
+          mapfile -d '' apks < <(find Goal.Android/bin/Release -type f -name '*-Signed.apk' -print0)
           if [[ ${#apks[@]} -ne 1 ]]; then
             echo "Expected exactly one signed APK, found ${#apks[@]}." >&2
             exit 1
@@ -80,6 +128,8 @@ jobs:
           JAVA_HOME="$RUNNER_TEMP/jdk" "$apksigner" verify --verbose artifacts/Goal.apk
           cd artifacts
           sha256sum Goal.apk > Goal.apk.sha256
+          zip -9 Goal-Android.zip Goal.apk Goal.apk.sha256
+          sha256sum Goal-Android.zip > Goal-Android.zip.sha256
 
       - name: Save installable APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -88,6 +138,8 @@ jobs:
           path: |
             artifacts/Goal.apk
             artifacts/Goal.apk.sha256
+            artifacts/Goal-Android.zip
+            artifacts/Goal-Android.zip.sha256
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -95,7 +147,7 @@ jobs:
   release:
     name: Publish APK download
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -113,6 +165,7 @@ jobs:
             --dir artifacts
           cd artifacts
           sha256sum -c Goal.apk.sha256
+          sha256sum -c Goal-Android.zip.sha256
 
       - name: Publish a GitHub Release
         shell: bash
@@ -122,15 +175,21 @@ jobs:
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
           ## Goal
 
-          A minimal C# and .NET 11 Android app showing **What is your goal?** on a white screen.
+          Turn PDF textbooks into chapter-based question banks. Supply your own Gemini API key in Settings. Each completed batch is saved locally and playable while generation continues. Quota waits are saved and retried automatically while the app can run.
 
           Download **Goal.apk** on an ARM64 Android phone running Android 7.0 or newer, then open it to install. Android may ask you to allow installation from the browser or file manager you use.
 
-          This is a standalone **Debug test build**, signed with a fresh development key. No signing key is published. Later builds can require uninstalling the previous test version before installation because the signing key changes. This app does not store user data. A persistent private signing key is needed before distributing production updates.
+          If APK downloading is awkward, download **Goal-Android.zip**, extract it, and install the APK inside.
+
+          This standalone Release build uses a persistent private signing key held in encrypted repository secrets. If you installed the earlier white-screen prototype, uninstall it once before installing this version because that prototype used a different signing key. Later releases signed by this pipeline can update this version while retaining its saved data.
+
+          Goal uses Avalonia UI and shares its C# code with the native iOS project. Installing the iOS app requires Apple signing and provisioning. Study questions are generated by AI and should be checked against the source, particularly for medical material. Generation requires a network connection; saved quizzes work offline.
           NOTES
           release_url=$(gh release create "$tag" \
             'artifacts/Goal.apk#Goal Android APK' \
             artifacts/Goal.apk.sha256 \
+            'artifacts/Goal-Android.zip#Goal Android ZIP' \
+            artifacts/Goal-Android.zip.sha256 \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Goal Android build $GITHUB_RUN_NUMBER" \

@@ -20,15 +20,19 @@ public sealed class App : Application
         {
             activities.MainViewFactory = () => new GoalView();
         }
+        else if (ApplicationLifetime is ISingleViewApplicationLifetime singleView)
+        {
+            singleView.MainView = new GoalView();
+        }
         else if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             desktop.MainWindow = new Window
             {
                 Title = "Goal",
-                Width = 420,
-                Height = 720,
-                MinWidth = 240,
-                MinHeight = 240,
+                Width = 480,
+                Height = 820,
+                MinWidth = 320,
+                MinHeight = 440,
                 Content = new GoalView()
             };
         }

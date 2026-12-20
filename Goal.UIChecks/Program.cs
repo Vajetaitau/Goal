@@ -89,6 +89,32 @@ internal static class Program
             AssertHorizontalFit();
             Capture(output, "02-settings.png");
 
+            // Current Google authorization keys can be dotted and longer than 300 characters.
+            // These deliberately synthetic values never leave the local session store.
+            var revealKey = Controls<CheckBox>().Single(box => TextOf(box.Content) == "Show API key");
+            foreach (var syntheticKey in new[]
+            {
+                "AQ." + new string('A', 64) + "test_123-",
+                "AQ." + new string('b', 768) + "test_456-"
+            })
+            {
+                keyInput.Text = syntheticKey;
+                Click("Save settings & key");
+                PumpUntil(() => FindButton("Save settings & key").IsEnabled, "Saving a synthetic current-format API key");
+                Require(AppServices.ApiKeyStore.GetAsync().GetAwaiter().GetResult() == syntheticKey,
+                    "Saving a current-format API key preserves its complete exact text.");
+                Require(keyInput.PasswordChar != '\0' && !keyInput.RevealPassword && keyInput.Text == syntheticKey,
+                    "Saving a key leaves its input masked and unchanged.");
+                revealKey.IsChecked = true;
+                Pump();
+                Require(keyInput.RevealPassword && keyInput.Text == syntheticKey,
+                    "Showing a key changes only visibility, never its content.");
+                revealKey.IsChecked = false;
+                Pump();
+                Require(!keyInput.RevealPassword && keyInput.Text == syntheticKey,
+                    "Hiding a key preserves its complete text.");
+            }
+
             Click("Books");
             Click("Open chapters");
             Pump();
@@ -137,7 +163,7 @@ internal static class Program
 
             view.Dispose();
             _window.Close();
-            Console.WriteLine("PASS: native UI at390x844/320px, offline chapter banks, masked key, upload consent, radio exclusivity, answer navigation, explicit unanswered score, source review, tab-state preservation.");
+            Console.WriteLine("PASS: native UI at390x844/320px, offline chapter banks, dotted/long key save round-trip and masking, upload consent, radio exclusivity, answer navigation, explicit unanswered score, source review, tab-state preservation.");
             Console.WriteLine("Screenshots: " + output);
             return 0;
         }

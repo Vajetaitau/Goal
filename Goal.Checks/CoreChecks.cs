@@ -10,7 +10,7 @@ namespace Goal.Checks;
 /// <summary>Offline executable regression checks; never calls Google or uses a real API key.</summary>
 public static class CoreChecks
 {
-    private const string FakeKey = "unit-test-key-not-a-real-credential";
+    private static readonly string FakeKey = "AQ.offline-test-only." + new string('x', 768) + ".not-a-real-credential";
     private const string FileUri = "https://generativelanguage.googleapis.com/v1beta/files/test1";
     private const string UploadUri = "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=test-session";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -19,6 +19,7 @@ public static class CoreChecks
     public static async Task RunAsync()
     {
         ValidatorChecks();
+        await ApiKeyCompatibilityAsync();
         await ProviderPipelineAsync();
         await ProviderCleanupOnMalformedOutputAsync();
         await ProviderCancellationCleansUpAsync();
@@ -26,7 +27,46 @@ public static class CoreChecks
         await ProviderTransportBoundariesAsync();
         await StorageAsync();
         AttemptChecks();
-        Console.WriteLine("PASS: schema checks; complete-PDF multi-pass requests; failure/cancellation cleanup; quota/Retry-After; upload origin and size bounds; atomic storage; answer shuffle/scoring.");
+        Console.WriteLine("PASS: schema checks; standard and authorization API-key compatibility; complete-PDF multi-pass requests; failure/cancellation cleanup; quota/Retry-After; upload origin and size bounds; atomic storage; answer shuffle/scoring.");
+    }
+
+    private static async Task ApiKeyCompatibilityAsync()
+    {
+        // These are synthetic inputs, never real Google credentials. No network is used.
+        foreach (var expected in new[]
+        {
+            "AIza-offline-test-not-a-real-credential",
+            FakeKey,
+            "AQ." + new string('x', GeminiApiKey.MaximumLength - 3)
+        })
+        {
+            var calls = 0;
+            using var handler = new MockHandler((request, token) =>
+            {
+                calls++;
+                Check.True(request.Headers.GetValues("x-goog-api-key").Single() == expected,
+                    "An opaque key reaches the header intact, including dots and all characters of a long key.");
+                Check.False(request.RequestUri!.AbsoluteUri.Contains(expected, StringComparison.Ordinal),
+                    "Credentials never appear in request URLs.");
+                Check.Equal(HttpMethod.Get, request.Method);
+                return Task.FromResult(Response(HttpStatusCode.OK, "{\"supportedGenerationMethods\":[\"generateContent\"]}"));
+            });
+            using var client = new HttpClient(handler);
+            using var provider = new GeminiQuizProvider(client);
+            await provider.TestConnectionAsync(" \r\n" + expected + "\t ", "gemini-3.5-flash-lite");
+            Check.Equal(1, calls);
+        }
+
+        foreach (var invalid in new string?[]
+        {
+            null, "", " \t\r\n", "AQ.synthetic key", "AQ.synthetic\r\nInjected: value",
+            "AQ.synthetic\0key", "AQ.synthetic\u200Bkey", "AQ.synthetic\u007Fkey",
+            new string('x', GeminiApiKey.MaximumLength + 1)
+        })
+        {
+            var error = Check.Throws<QuizGenerationException>(() => GeminiApiKey.Normalize(invalid));
+            Check.False(error.Message.Contains("synthetic", StringComparison.Ordinal), "Invalid input is not echoed in errors.");
+        }
     }
 
     private static void ValidatorChecks()

@@ -22,7 +22,7 @@ public sealed class AndroidApiKeyStore : IApiKeyStore
     private const byte EnvelopeVersion = 1;
     private const int IvLength = 12;
     private const int TagLength = 16;
-    private const int MaximumKeyBytes = 4096;
+    private const int MaximumKeyBytes = GeminiApiKey.MaximumLength;
     private const int MaximumEnvelopeBytes = 1 + IvLength + MaximumKeyBytes + TagLength;
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -51,12 +51,7 @@ public sealed class AndroidApiKeyStore : IApiKeyStore
 
     public Task SaveAsync(string apiKey)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
-            throw new ArgumentException("Enter a Gemini API key to save.", nameof(apiKey));
-
-        var normalized = apiKey.Trim();
-        if (Utf8.GetByteCount(normalized) > MaximumKeyBytes)
-            throw new ArgumentException("This API key is too long. Check that you copied only the key.", nameof(apiKey));
+        var normalized = GeminiApiKey.Normalize(apiKey);
 
         return RunSerializedAsync(() =>
         {

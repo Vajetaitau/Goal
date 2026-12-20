@@ -46,7 +46,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
     /// <summary>Checks key/model access without generating content or uploading a PDF.</summary>
     public async Task TestConnectionAsync(string apiKey, string model, CancellationToken cancellationToken = default)
     {
-        var key = ValidateKey(apiKey);
+        var key = GeminiApiKey.Normalize(apiKey);
         QuizValidator.ValidateModel(model);
         var reply = await SendAsync(() => Request(HttpMethod.Get, $"{ApiOrigin}/v1beta/models/{model}", key),
             cancellationToken, timeoutSeconds: 30).ConfigureAwait(false);
@@ -70,7 +70,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
     {
         ArgumentNullException.ThrowIfNull(pdf);
         QuizValidator.ValidateOptions(options);
-        var key = ValidateKey(apiKey);
+        var key = GeminiApiKey.Normalize(apiKey);
         var sourceName = SafeFileName(fileName);
         var totalSteps = 5 + options.ValidationPasses;
         RemoteFile? uploaded = null;
@@ -395,7 +395,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
     private static QuizGenerationException HttpError(HttpStatusCode status, TimeSpan? retryAfter) => (int)status switch
     {
         400 => new("Gemini could not process this request. Check that the selected model supports PDF input and structured output, and use an unencrypted PDF of at most 50 MB and 1,000 pages."),
-        401 or 403 => new("Google rejected the API key or this project's access. Check your key, API restrictions, and Gemini availability for your account and region."),
+        401 or 403 => new("Google rejected the API key or this project's access. If you just created the key, wait one minute and try again. Otherwise check the key's status, API restrictions, and Gemini availability for your account and region."),
         404 => new("The selected model or uploaded PDF is no longer available. Check the model ID and try again."),
         413 => new("The PDF exceeds Google's upload limits. Choose a smaller chapter or section."),
         429 => new("Your Gemini quota or rate limit has been reached. Try again after your quota resets, or reduce the number of questions and review passes. The app will not switch models or enable billing.", isQuotaExceeded: true, isTransient: true, retryAfter: retryAfter),
@@ -482,14 +482,6 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             await copy.DisposeAsync().ConfigureAwait(false);
             throw;
         }
-    }
-
-    private static string ValidateKey(string? apiKey)
-    {
-        var key = apiKey?.Trim();
-        if (string.IsNullOrEmpty(key) || key.Length > 512 || key.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_'))
-            throw new QuizGenerationException("Add a valid Gemini API key in Settings before generating a quiz.");
-        return key;
     }
 
     private static string SafeFileName(string? name)

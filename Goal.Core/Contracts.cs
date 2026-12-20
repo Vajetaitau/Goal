@@ -79,7 +79,7 @@ public sealed class SessionApiKeyStore : IApiKeyStore
     public bool CanPersist => false;
     public string StorageDescription => "The API key is kept only for this app session on this platform.";
     public Task<string?> GetAsync() => Task.FromResult(_apiKey);
-    public Task SaveAsync(string apiKey) { _apiKey = apiKey; return Task.CompletedTask; }
+    public Task SaveAsync(string apiKey) { _apiKey = GeminiApiKey.Normalize(apiKey); return Task.CompletedTask; }
     public Task ClearAsync() { _apiKey = null; return Task.CompletedTask; }
 }
 

@@ -39,14 +39,13 @@ public sealed class IosApiKeyStore : IApiKeyStore
 
     public async Task SaveAsync(string apiKey)
     {
-        if (string.IsNullOrWhiteSpace(apiKey) || apiKey.Length > 512 || apiKey.Any(char.IsControl))
-            throw new QuizStorageException("Enter a valid Gemini API key before saving it.");
+        var normalized = GeminiApiKey.Normalize(apiKey);
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             await Task.Run(() =>
             {
-                using var value = NSData.FromString(apiKey.Trim(), NSStringEncoding.UTF8);
+                using var value = NSData.FromString(normalized, NSStringEncoding.UTF8);
                 using var entry = Query();
                 entry.ValueData = value;
                 entry.Accessible = SecAccessible.WhenUnlockedThisDeviceOnly;

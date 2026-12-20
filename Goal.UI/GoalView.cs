@@ -199,6 +199,7 @@ public sealed partial class GoalView : UserControl, IDisposable
         AutomationProperties.SetName(_keyInput, "Gemini API key");
         keyCard.Children.Add(_keyInput);
         keyCard.Children.Add(_revealKey);
+        keyCard.Children.Add(Text("Paste the full key copied from Google AI Studio. Both standard and newer AQ. keys are supported.", 13, Muted));
         keyCard.Children.Add(Text(AppServices.ApiKeyStore.StorageDescription, 13, Muted));
         keyCard.Children.Add(new HyperlinkButton
         {
@@ -257,7 +258,7 @@ public sealed partial class GoalView : UserControl, IDisposable
         var options = ReadOptions();
         QuizValidator.ValidateOptions(options);
         var key = (_keyInput.Text ?? "").Trim();
-        if (key.Length > 0) ValidateKeyInput(key);
+        if (key.Length > 0) key = GeminiApiKey.Normalize(key);
         _settingsBusy = true;
         UpdateEnabledState();
         try
@@ -268,6 +269,7 @@ public sealed partial class GoalView : UserControl, IDisposable
                 try { await AppServices.ApiKeyStore.SaveAsync(key); }
                 catch { throw new QuizStorageException("Your API key could not be saved securely. Try again or restart the app."); }
                 _apiKey = key;
+                _keyInput.Text = key;
             }
             _confirmClear = false;
             _clearKey.Content = Text("Clear saved key", 15);
@@ -286,8 +288,7 @@ public sealed partial class GoalView : UserControl, IDisposable
     private async Task TestConnectionAsync()
     {
         if (!_ready || _settingsBusy || _operationBusy) return;
-        var key = (_keyInput.Text ?? "").Trim();
-        ValidateKeyInput(key);
+        var key = GeminiApiKey.Normalize(_keyInput.Text);
         var options = ReadOptions();
         QuizValidator.ValidateOptions(options);
         _settingsBusy = true;
@@ -353,12 +354,6 @@ public sealed partial class GoalView : UserControl, IDisposable
             _settingsBusy = false;
             UpdateEnabledState();
         }
-    }
-
-    private static void ValidateKeyInput(string key)
-    {
-        if (key.Length is < 15 or > 300 || key.Any(char.IsWhiteSpace) || key.Any(char.IsControl))
-            throw new QuizGenerationException("Paste a complete Gemini API key in Settings, then save it.");
     }
 
     private void UpdateKeyStatus()

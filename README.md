@@ -19,6 +19,8 @@ A native **C# / .NET 11 / Avalonia UI** application for Android and iPhone. Impo
 
 Saved questions and offline practice require no Gemini connection. Each question has four distinct choices, one designated correct answer, an explanation, source evidence, and original **PDF page numbers**. Printed textbook numbering may differ. Incorrect and unanswered responses are included in the review. Answer choices are shuffled without changing which answer is correct.
 
+Both standard Gemini keys and newer authorization keys beginning with `AQ.` are supported. Copy the full key with AI Studio's Copy button; the app trims surrounding whitespace and keeps the remaining key intact. **Test connection** sends it only in the `x-goog-api-key` header and lets Google determine whether it is active and authorized. Newly created keys may take up to one minute to activate. The app allows keys up to 4,096 ASCII characters across settings, transport and secure storage; this is an application input bound, not a Google key-format requirement. See [Google's key documentation](https://ai.google.dev/gemini-api/docs/api-key).
+
 ## Whole-book processing
 
 The local import limit is **500 MB and 5,000 pages**. Each selected chapter is processed in consecutive slices of at most 20 pages, shrinking further when a slice would exceed the preferred 24 MB upload size. A single PDF page over Gemini's 50 MB limit requires a smaller export of the source. Scanned pages retain their images for Gemini's document understanding; this is not a text-only extraction pipeline.

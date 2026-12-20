@@ -70,7 +70,7 @@ dotnet build Goal.Android -c Release -r android-arm64 -t:SignAndroidPackage
 
 # On a Mac with Xcode 27.2:
 dotnet workload install ios --version 11.0.101.1
-dotnet build Goal.iOS -c Debug -r iossimulator-arm64 -p:EnableCodeSigning=false
+dotnet build Goal.iOS -c Debug -r iossimulator-arm64 -p:CodesignKey=-
 ```
 
 The offline checks exercise complete-PDF multi-pass requests, cancellation and remote cleanup, HTTP429 handling, invalid answer data, atomic storage, answer shuffling/scoring, chapter coverage, original page mapping, playing during generation, multi-day retry timing, restart recovery, and foreground gating. They make **no real Gemini calls** and require no API key. Real model quality and project eligibility must be verified with the user's own key and book.
@@ -92,7 +92,7 @@ Passwords are passed through .NET's `env:` password input, not literal command-l
 
 ### iPhone
 
-The `Build and verify iPhone app` workflow uses a Mac runner, installs the pinned iOS workload, builds the simulator app, launches it, and saves an iPhone screenshot. It does not need an Apple account for the simulator path.
+The `Build and verify iPhone app` workflow uses a Mac runner, installs the pinned iOS workload, builds the simulator app with ad-hoc signing, launches it, verifies that its process remains alive, and saves an iPhone screenshot. It does not need an Apple account for the simulator path. A single bounded retry handles the documented iOS 27 no-process-handle simulator failure; console output, simulator logs, and crash reports are preserved even when launch fails. Simulator API keys are session-only because this CI configuration does not provision a Keychain access group.
 
 Its manual `signed_ipa` option builds a device IPA after these Apple-issued credentials have been configured:
 

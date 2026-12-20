@@ -20,7 +20,7 @@ public sealed partial class AppDelegate : AvaloniaAppDelegate<App>
         Directory.CreateDirectory(dataDirectory);
         ExcludeStudyDataFromBackup(dataDirectory);
 
-        // Unsigned simulator bundles lack a valid Keychain access-group entitlement.
+        // CI simulator bundles use ad-hoc signing without a Keychain access-group entitlement.
         // They explicitly use session storage; a signed physical device uses Apple Keychain.
         IApiKeyStore keyStore = ObjCRuntime.Runtime.Arch == ObjCRuntime.Arch.SIMULATOR
             ? new SessionApiKeyStore()

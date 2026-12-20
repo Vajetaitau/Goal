@@ -87,10 +87,11 @@ public sealed class StudyGenerationCoordinator
         try
         {
             await using var stream = new FileStream(_pendingPath, FileMode.Open, FileAccess.Read, FileShare.Read, 8192, true);
-            if (stream.Length > 64_000) throw new InvalidDataException();
+            // A fully selected 5,000-page book can have 5,000 one-page bookmarks.
+            if (stream.Length > 512_000) throw new InvalidDataException();
             var pending = await JsonSerializer.DeserializeAsync<PendingStudyJob>(stream, JsonOptions, cancellationToken);
             if (pending is null || !Guid.TryParseExact(pending.BookId, "N", out _) || pending.ChapterIds is null
-                || pending.ChapterIds.Count is < 1 or > 1000 || pending.ChapterIds.Any(id => !Guid.TryParseExact(id, "N", out _))
+                || pending.ChapterIds.Count is < 1 or > BookStudyService.MaxPageCount || pending.ChapterIds.Any(id => !Guid.TryParseExact(id, "N", out _))
                 || pending.Target is < 1 or > 1000 || pending.Options is null || pending.QuotaRetries is < 0 or > 100_000)
                 throw new InvalidDataException();
             QuizValidator.ValidateOptions(pending.Options);

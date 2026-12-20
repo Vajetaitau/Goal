@@ -28,6 +28,9 @@ public sealed record StudyChapter
     public int ProcessedPageCount { get; init; }
     public List<QuizBatchRecord> SkippedRanges { get; init; } = [];
     public bool NoStudyMaterial { get; init; }
+    /// <summary>A default-selection suggestion only. The user can still include this entire section.</summary>
+    public bool SuggestedSkip { get; init; }
+    public string? SuggestedSkipReason { get; init; }
     public string LastMessage { get; init; } = "Not started";
     public int PageCount => EndPage - StartPage + 1;
     public bool IsComplete => (GeneratedQuestionCount >= TargetQuestionCount || NoStudyMaterial) && ProcessedPageCount >= PageCount;

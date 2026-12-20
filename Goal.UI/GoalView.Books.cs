@@ -26,12 +26,14 @@ public sealed partial class GoalView
     private readonly ProgressBar _workerProgress = new() { Height = 3, Foreground = Teal };
     private readonly ComboBox _targetInput = Choice(["20", "40", "60", "100", "200"], "40");
     private readonly CheckBox _googleConsent = new() { MinHeight = 48, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-    private readonly HashSet<string> _selectedChapters = [];
+    private HashSet<string> _selectedChapters = [];
+    private readonly Dictionary<string, HashSet<string>> _chapterSelections = [];
     private readonly Dictionary<string, (TextBlock Count, TextBlock Status, Button Practice)> _chapterRows = [];
     private IReadOnlyList<StudyBook> _books = [];
     private Button _importButton = null!;
     private Button _cancelImport = null!;
     private Button _generateButton = null!;
+    private Button _selectStudySections = null!;
     private Button _workerPause = null!;
     private Button _workerOpen = null!;
     private Border _workerBanner = null!;
@@ -89,6 +91,20 @@ public sealed partial class GoalView
         options.Children.Add(_selectionSummary);
         options.Children.Add(_chapterStatus);
         chapters.Children.Add(Card(options));
+        _selectStudySections = Button("Select study sections", () =>
+        {
+            var book = SelectedBook;
+            if (book is not null)
+            {
+                _selectedChapters.Clear();
+                foreach (var chapter in book.Chapters.Where(chapter => !chapter.SuggestedSkip))
+                    _selectedChapters.Add(chapter.Id);
+            }
+            RenderChapterRows();
+            return Task.CompletedTask;
+        });
+        _selectStudySections.IsVisible = false;
+        chapters.Children.Add(_selectStudySections);
         var selections = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10 };
         selections.Children.Add(Button("Select all", () =>
         {
@@ -180,7 +196,12 @@ public sealed partial class GoalView
                     await AppServices.Generation.ForgetAsync(book.Id);
                     await AppServices.Books.DeleteAsync(book.Id, _lifetime.Token);
                     _deleteBookId = null;
-                    if (_selectedBookId == book.Id) _selectedBookId = null;
+                    _chapterSelections.Remove(book.Id);
+                    if (_selectedBookId == book.Id)
+                    {
+                        _selectedBookId = null;
+                        _selectedChapters = [];
+                    }
                     await RefreshBooksAsync();
                     await RefreshSavedAsync();
                     ShowNotice("Book and its saved question banks deleted.");
@@ -201,9 +222,15 @@ public sealed partial class GoalView
     {
         if (_selectedBookId != book.Id)
         {
-            _selectedChapters.Clear();
-            foreach (var chapter in book.Chapters.Where(c => !c.IsComplete)) _selectedChapters.Add(chapter.Id);
-            if (_selectedChapters.Count == 0 && book.Chapters.Count > 0) _selectedChapters.Add(book.Chapters[0].Id);
+            if (!_chapterSelections.TryGetValue(book.Id, out var selection))
+            {
+                selection = book.Chapters.Where(chapter => !chapter.SuggestedSkip && !chapter.IsComplete)
+                    .Select(chapter => chapter.Id).ToHashSet(StringComparer.Ordinal);
+                _chapterSelections.Add(book.Id, selection);
+            }
+            // Keep each book's explicit choices when navigating away and returning.
+            _selectedChapters = selection;
+            _selectedChapters.IntersectWith(book.Chapters.Select(chapter => chapter.Id));
             _googleConsent.IsChecked = false;
             _chapterPage = 0;
         }
@@ -219,6 +246,7 @@ public sealed partial class GoalView
     {
         var book = SelectedBook;
         if (book is null) return;
+        _selectStudySections.IsVisible = book.Chapters.Any(chapter => chapter.SuggestedSkip);
         _chapterTitle.Text = book.Title;
         _chapterInfo.Text = $"{book.PageCount:N0} PDF page{(book.PageCount == 1 ? "" : "s")} · {book.ChapterDetection} · {SizeLabel(book.FileSizeBytes)}";
         _chapterSummary.Text = $"{book.GeneratedQuestionCount:N0} questions saved across {book.Chapters.Count:N0} section{(book.Chapters.Count == 1 ? "" : "s")}";
@@ -259,6 +287,18 @@ public sealed partial class GoalView
                 UpdateBookEnabledState();
             };
             content.Children.Add(select);
+            if (chapter.SuggestedSkip)
+            {
+                var reason = string.IsNullOrWhiteSpace(chapter.SuggestedSkipReason)
+                    ? "Likely non-study material" : chapter.SuggestedSkipReason;
+                content.Children.Add(new Border
+                {
+                    Background = PaleWarning,
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 7),
+                    Child = Text("Suggested skip · " + reason, 12, Warning)
+                });
+            }
             content.Children.Add(Text($"PDF pages {chapter.StartPage:N0}–{chapter.EndPage:N0}", 13, Muted));
             var count = Text($"{chapter.GeneratedQuestionCount:N0} / {chapter.TargetQuestionCount:N0} questions · {chapter.ProcessedPageCount:N0}/{chapter.PageCount:N0} pages processed", 13, Teal);
             var status = Text(chapter.LastMessage, 12, Muted);

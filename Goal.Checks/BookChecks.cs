@@ -72,9 +72,73 @@ internal static class BookChecks
             var skipCalls = emptyProvider.Calls;
             await emptyService.GenerateAsync(skipped, skipped.Chapters.Select(c => c.Id).ToArray(), 40, "fake-key-only", settings);
             Require(emptyProvider.Calls == skipCalls, "Non-study page checkpoints also survive and avoid repeat uploads.");
+            await CheckSectionSuggestionsAsync(Path.Combine(directory, "suggestions"));
             Console.WriteLine("PASS: book import, bookmark/fallback coverage, live playable banks, quota checkpoint/restart, page remapping, stable quiz snapshots, no-repeat completion, deletion.");
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    private static async Task CheckSectionSuggestionsAsync(string directory)
+    {
+        var repository = new JsonQuizRepository(Path.Combine(directory, "quizzes"));
+        var provider = new ControlledProvider();
+        var service = new BookStudyService(directory, provider, repository);
+        string[] titles = ["Front cover", "Title page", "Table of contents", "Acknowledgements", "Index", "References", "Bibliography", "III. References",
+            "Introduction", "Appendix", "Glossary", "Body mass index", "Reference ranges", "References for clinical practice"];
+        var pages = titles.Select((_, index) => $"Original page {index + 1}. Study content for verification.").ToArray();
+        var book = await service.ImportAsync(new MemoryStream(CreateSuggestionPdf(pages, titles)), "Section suggestions.pdf");
+        Require(book.Chapters.Take(8).All(c => c.SuggestedSkip && !string.IsNullOrWhiteSpace(c.SuggestedSkipReason))
+            && book.Chapters.Skip(8).All(c => !c.SuggestedSkip), "Exact front/back matter titles are suggestions; study titles containing similar words stay selected.");
+        Require(book.Chapters.SelectMany(c => Enumerable.Range(c.StartPage, c.PageCount)).SequenceEqual(Enumerable.Range(1, pages.Length)),
+            "Suggested skips preserve all source pages exactly once.");
+        var manual = await service.GenerateAsync(book, [book.Chapters[5].Id], 1, "fake-key-only", new QuizGenerationOptions());
+        Require(manual.Chapters[5].GeneratedQuestionCount == 1, "A user can explicitly generate questions for a suggested-skip section.");
+
+        // Simulate an existing index from before suggestion fields were introduced.
+        var path = Path.Combine(directory, "books", book.Id, "book.json");
+        var legacy = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        foreach (var chapter in legacy["Chapters"]!.AsArray())
+        {
+            chapter!.AsObject().Remove("SuggestedSkip");
+            chapter.AsObject().Remove("SuggestedSkipReason");
+        }
+        await File.WriteAllTextAsync(path, legacy.ToJsonString());
+        var reopened = (await service.ListAsync()).Single();
+        Require(reopened.Chapters.Take(8).All(c => c.SuggestedSkip)
+            && reopened.Chapters.Select(c => c.Id).SequenceEqual(book.Chapters.Select(c => c.Id))
+            && reopened.Chapters[5].GeneratedQuestionCount == 1, "Old-book title hints preserve section IDs and saved questions.");
+
+        var mixedPages = Enumerable.Range(1, 30).Select(p => $"Original page {p}. Study content for verification.").ToArray();
+        mixedPages[0] = "Title page\nSynthetic medicine textbook";
+        mixedPages[1] = "Contents\nAnatomy ........ 3\nPhysiology ........ 14";
+        var mixed = await service.ImportAsync(new MemoryStream(CreateSuggestionPdf(mixedPages)), "Mixed opening section.pdf");
+        Require(mixed.Chapters.Where(c => c.SuggestedSkip).SelectMany(c => Enumerable.Range(c.StartPage, c.PageCount)).SequenceEqual([1, 2]),
+            "Explicit non-study edge pages are split out; a mixed 25-page section is not skipped wholesale.");
+        Require(mixed.Chapters.SelectMany(c => Enumerable.Range(c.StartPage, c.PageCount)).SequenceEqual(Enumerable.Range(1, 30))
+            && mixed.Chapters.Where(c => c.StartPage >= 3).All(c => !c.SuggestedSkip), "Mixed-section study pages remain available and selected by default.");
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "books", mixed.Id, "book.json")))!;
+        Require(saved["Chapters"]!.AsArray().Take(2).All(c => c!["SuggestedSkip"]!.GetValue<bool>()), "PDF-content suggestions are persisted with the source index.");
+        Console.WriteLine("PASS: anchored section suggestions, protected study titles, old-index reconciliation, manual override, mixed-section page coverage.");
+    }
+
+    private static byte[] CreateSuggestionPdf(string[] pages, string[]? bookmarks = null)
+    {
+        using var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        foreach (var text in pages)
+        {
+            var page = builder.AddPage(PageSize.A4);
+            var top = 750;
+            foreach (var line in text.Split('\n'))
+            {
+                page.AddText(line, 12, new PdfPoint(40, top), font);
+                top -= 20;
+            }
+        }
+        if (bookmarks is not null)
+            builder.Bookmarks = new Bookmarks(bookmarks.Select((title, index) => new DocumentBookmarkNode(title, 0,
+                new ExplicitDestination(index + 1, ExplicitDestinationType.FitPage, ExplicitDestinationCoordinates.Empty), [])).ToArray());
+        return builder.Build();
     }
 
     internal static byte[] CreatePdf(int pages, bool bookmarks)

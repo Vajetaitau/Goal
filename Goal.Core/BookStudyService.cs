@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using UglyToad.PdfPig;
+using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 using UglyToad.PdfPig.Outline;
 using UglyToad.PdfPig.Writer;
 
@@ -235,6 +237,7 @@ public sealed class BookStudyService(string dataDirectory, IQuizAiProvider provi
         if (pdf.NumberOfPages is < 1 or > MaxPageCount)
             throw new QuizGenerationException("This version accepts books with 1–5,000 pages. Split larger books into volumes first.");
         var chapters = new List<StudyChapter>();
+        var pageSections = new HashSet<string>(StringComparer.Ordinal);
         var method = "25-page sections (no usable chapter bookmarks)";
         try
         {
@@ -249,7 +252,11 @@ public sealed class BookStudyService(string dataDirectory, IQuizAiProvider provi
                 {
                     var starts = level.OrderBy(n => n.PageNumber).DistinctBy(n => n.PageNumber).ToList();
                     if (starts[0].PageNumber > 1)
-                        chapters.Add(new() { Title = "Opening pages", StartPage = 1, EndPage = starts[0].PageNumber - 1 });
+                    {
+                        var opening = new StudyChapter { Title = "Opening pages", StartPage = 1, EndPage = starts[0].PageNumber - 1 };
+                        chapters.Add(opening);
+                        pageSections.Add(opening.Id);
+                    }
                     for (var i = 0; i < starts.Count; i++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -261,14 +268,135 @@ public sealed class BookStudyService(string dataDirectory, IQuizAiProvider provi
             }
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception e) when (e is not OutOfMemoryException) { chapters.Clear(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { chapters.Clear(); pageSections.Clear(); }
         if (chapters.Count == 0)
+        {
             for (var start = 1; start <= pdf.NumberOfPages; start += PagesPerSection)
-                chapters.Add(new() { Title = $"Section {chapters.Count + 1} · pages {start}–{Math.Min(start + PagesPerSection - 1, pdf.NumberOfPages)}", StartPage = start, EndPage = Math.Min(start + PagesPerSection - 1, pdf.NumberOfPages) });
+            {
+                var section = new StudyChapter { Title = $"Section {chapters.Count + 1} · pages {start}–{Math.Min(start + PagesPerSection - 1, pdf.NumberOfPages)}", StartPage = start, EndPage = Math.Min(start + PagesPerSection - 1, pdf.NumberOfPages) };
+                chapters.Add(section);
+                pageSections.Add(section.Id);
+            }
+        }
+        chapters = SuggestSections(pdf, chapters, pageSections, cancellationToken);
         var title = CleanText(Path.GetFileNameWithoutExtension(name), 180);
         return new StudyBook { Id = id, Title = title.Length == 0 ? "Study book" : title, SourceFileName = name,
             PageCount = pdf.NumberOfPages, FileSizeBytes = bytes, ChapterDetection = method, Chapters = chapters };
     }
+
+    private static List<StudyChapter> SuggestSections(PdfDocument pdf, List<StudyChapter> chapters,
+        HashSet<string> pageSections, CancellationToken cancellationToken)
+    {
+        // Inspect only a small number of edge pages. Image-only/scanned pages are never
+        // considered blank or non-study merely because local text extraction is empty.
+        var pageHints = new Dictionary<int, SectionSuggestion>();
+        var candidates = Enumerable.Range(1, Math.Min(8, pdf.NumberOfPages))
+            .Concat(Enumerable.Range(Math.Max(1, pdf.NumberOfPages - 7), Math.Min(8, pdf.NumberOfPages))).Distinct();
+        foreach (var number in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!chapters.Any(c => pageSections.Contains(c.Id) && number >= c.StartPage && number <= c.EndPage)) continue;
+            try
+            {
+                var page = pdf.GetPage(number);
+                if (page.Letters.Count > 10_000) continue;
+                var hint = SuggestPage(ContentOrderTextExtractor.GetText(page));
+                if (hint is not null) pageHints[number] = hint;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception e) when (e is not OutOfMemoryException) { /* A suggestion must never prevent import. */ }
+        }
+
+        var result = new List<StudyChapter>();
+        foreach (var chapter in chapters)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!pageSections.Contains(chapter.Id) || !pageHints.Keys.Any(p => p >= chapter.StartPage && p <= chapter.EndPage))
+            {
+                result.Add(ApplyTitleSuggestion(chapter));
+                continue;
+            }
+            // Split only the individually identified pages from a mixed fallback section.
+            // Every original page remains present, once, and can be selected explicitly.
+            for (var start = chapter.StartPage; start <= chapter.EndPage;)
+            {
+                var hint = pageHints.GetValueOrDefault(start);
+                var end = start;
+                while (end < chapter.EndPage && pageHints.GetValueOrDefault(end + 1) == hint) end++;
+                result.Add(new StudyChapter
+                {
+                    Title = hint?.Heading ?? $"Study pages {start}–{end}", StartPage = start, EndPage = end,
+                    SuggestedSkip = hint is not null, SuggestedSkipReason = hint?.Reason
+                });
+                start = end + 1;
+            }
+        }
+        return result;
+    }
+
+    private static SectionSuggestion? SuggestPage(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 30_000) return null;
+        var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => !Regex.IsMatch(line, @"^(?:[0-9]{1,5}|[ivxlcdm]{1,8})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToArray();
+        if (lines.Length == 0) return null;
+        var hint = SuggestTitle(lines[0]);
+        if (hint is null) return null;
+        var body = lines.Skip(1).ToArray();
+        // An explicit new study heading on the same page makes the page ambiguous.
+        if (body.Any(line => NormalizeSectionTitle(line) is "introduction" or "appendix" or "glossary"
+            || Regex.IsMatch(line, @"^(?:chapter|section|part)\s+[0-9ivxlcdm]+(?:\b|[.:])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+                && !Regex.IsMatch(line, @"\s[0-9]+$"))) return null;
+        if (body.Length == 0) return hint;
+        if (hint.Heading == "Cover / title page" && text.Length > 1000) return null;
+        if (hint.Heading is "Contents" or "Index")
+        {
+            var entries = body.Count(line => Regex.IsMatch(line, @"(?:\s|\.{2,})[0-9ivxlcdm]+(?:[–—,-][0-9ivxlcdm]+)*\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+            if (entries < 2 || entries * 2 < body.Length) return null;
+        }
+        if (hint.Heading == "References")
+        {
+            var entries = body.Count(line => Regex.IsMatch(line, @"\b(?:18|19|20)[0-9]{2}\b|\bdoi\b|\bISBN\b|^\[[0-9]+\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+            if (entries < 2 || entries * 2 < body.Length) return null;
+        }
+        return hint;
+    }
+
+    private static StudyChapter ApplyTitleSuggestion(StudyChapter chapter)
+    {
+        var hint = SuggestTitle(chapter.Title);
+        return hint is null ? chapter : chapter with { SuggestedSkip = true, SuggestedSkipReason = hint.Reason };
+    }
+
+    private static string NormalizeSectionTitle(string? title)
+    {
+        var value = (title ?? "").Trim().ToLowerInvariant();
+        value = Regex.Replace(value, @"^(?:(?:chapter|section|part)\s+)?(?:[0-9]{1,4}|[ivxlcdm]{1,8})[\s.():\-–—]+", "", RegexOptions.CultureInvariant);
+        return Regex.Replace(value.Replace("&", " and ", StringComparison.Ordinal), @"[^\p{L}\p{N}]+", " ", RegexOptions.CultureInvariant).Trim();
+    }
+
+    private static SectionSuggestion? SuggestTitle(string? title) => NormalizeSectionTitle(title) switch
+    {
+        "cover" or "front cover" or "back cover" or "cover page" or "title" or "title page" or "half title" or "half title page"
+            or "viršelis" or "titulinis puslapis" => new("Cover / title page", "Cover or title-page material."),
+        "contents" or "table of contents" or "brief contents" or "detailed contents" or "contents at a glance"
+            or "list of figures" or "list of tables" or "list of illustrations" or "turinys" => new("Contents", "Contents or navigation pages."),
+        "acknowledgements" or "acknowledgments" or "acknowledgement" or "acknowledgment" or "dedication"
+            or "acknowledgements and dedication" or "acknowledgments and dedication" or "padėka" or "padėkos"
+            => new("Acknowledgements", "Acknowledgements or dedication."),
+        "index" or "subject index" or "author index" or "name index" or "general index" or "rodyklė" or "dalykinė rodyklė"
+            => new("Index", "Index or navigation list."),
+        "references" or "bibliography" or "selected references" or "further reading" or "suggested reading" or "recommended reading"
+            or "references and further reading" or "references and bibliography" or "literatūra" or "literatūros sąrašas" or "bibliografija"
+            => new("References", "Bibliography or reference-only section."),
+        "copyright" or "copyright page" or "publication details" or "publishing information" or "imprint"
+            or "contributors" or "list of contributors" or "about the authors" or "about the author"
+            => new("Publication details", "Publication details or contributor information."),
+        "preface" or "foreword" => new("Preface / foreword", "Preface or foreword; include it if useful for your study."),
+        _ => null
+    };
+
+    private sealed record SectionSuggestion(string Heading, string Reason);
 
     private static IEnumerable<BookmarkNode> Flatten(IEnumerable<BookmarkNode> roots, CancellationToken cancellationToken)
     {
@@ -325,7 +453,9 @@ public sealed class BookStudyService(string dataDirectory, IQuizAiProvider provi
                 || c.SkippedRanges is null || c.SkippedRanges.Count > MaxPageCount || c.SkippedRanges.Any(r => r.StartPage < c.StartPage || r.EndPage > c.EndPage || r.EndPage < r.StartPage))
             || !File.Exists(Path.Combine(BookDirectory(id), "source.pdf")))
             throw new QuizStorageException("The saved book is incomplete. Import the original PDF again.");
-        return book;
+        // Old indexes have neither suggestion field. Reconcile title-based hints without
+        // changing their section IDs, ranges, saved banks, or persisted page evidence.
+        return book with { Chapters = book.Chapters.Select(ApplyTitleSuggestion).ToList() };
     }
 
     private async Task SaveBookAsync(StudyBook book, CancellationToken cancellationToken)

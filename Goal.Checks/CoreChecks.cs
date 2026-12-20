@@ -141,6 +141,10 @@ public static class CoreChecks
             var config = root.GetProperty("generationConfig");
             Check.Equal("application/json", config.GetProperty("responseMimeType").GetString());
             Check.Equal(JsonValueKind.Object, config.GetProperty("responseJsonSchema").ValueKind);
+            var schemaText = config.GetProperty("responseJsonSchema").GetRawText();
+            foreach (var bound in new[] { "minItems", "maxItems", "minimum", "maximum" })
+                Check.False(schemaText.Contains('"' + bound + '"', StringComparison.Ordinal),
+                    "API schemas stay structural to avoid Gemini grammar-state expansion; client validators enforce bounds.");
             Check.False(root.TryGetProperty("tools", out _), "No tools can be invoked from untrusted PDF text.");
             var parts = root.GetProperty("contents")[0].GetProperty("parts");
             pdfUris.Add(parts[0].GetProperty("fileData").GetProperty("fileUri").GetString()!);

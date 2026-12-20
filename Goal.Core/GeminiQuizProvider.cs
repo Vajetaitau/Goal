@@ -49,7 +49,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         var key = GeminiApiKey.Normalize(apiKey);
         QuizValidator.ValidateModel(model);
         var reply = await SendAsync(() => Request(HttpMethod.Get, $"{ApiOrigin}/v1beta/models/{model}", key),
-            cancellationToken, timeoutSeconds: 30).ConfigureAwait(false);
+            cancellationToken, "model access", timeoutSeconds: 30).ConfigureAwait(false);
         try
         {
             using var json = JsonDocument.Parse(reply.Body);
@@ -87,7 +87,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
 
             progress?.Report(new("Reading every page and mapping its topics…", 3, totalSteps));
             var analysisJson = await GenerateJsonAsync(uploaded, key, options.Model, AnalysisPrompt(options),
-                AnalysisSchema, cancellationToken).ConfigureAwait(false);
+                AnalysisSchema, "document analysis", cancellationToken).ConfigureAwait(false);
             var analysis = ParseAnalysis(analysisJson);
 
             progress?.Report(new("Writing questions across the document…", 4, totalSteps));
@@ -95,14 +95,14 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
                 .Where(x => !string.IsNullOrWhiteSpace(x)).TakeLast(200)
                 .Select(x => x.Length <= 600 ? x : x[..600]), JsonOptions);
             var draft = await GenerateJsonAsync(uploaded, key, options.Model,
-                GenerationPrompt(options, analysisJson, exclusionContext), QuizSchema, cancellationToken).ConfigureAwait(false);
+                GenerationPrompt(options, analysisJson, exclusionContext), QuizSchema, "question draft", cancellationToken).ConfigureAwait(false);
             _ = ParseQuestions(draft, options.QuestionCount);
 
             for (var pass = 1; pass <= options.ValidationPasses; pass++)
             {
                 progress?.Report(new($"Checking every answer against the PDF · review {pass} of {options.ValidationPasses}…", 4 + pass, totalSteps));
                 draft = await GenerateJsonAsync(uploaded, key, options.Model,
-                    ReviewPrompt(options, analysisJson, draft, exclusionContext, pass), QuizSchema, cancellationToken).ConfigureAwait(false);
+                    ReviewPrompt(options, analysisJson, draft, exclusionContext, pass), QuizSchema, "review", cancellationToken).ConfigureAwait(false);
                 _ = ParseQuestions(draft, options.QuestionCount);
             }
 
@@ -149,7 +149,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
                 try
                 {
                     await SendAsync(() => Request(HttpMethod.Delete, $"{ApiOrigin}/v1beta/{uploaded.Name}", key),
-                        cleanupToken.Token, attempts: 1, timeoutSeconds: 12, acceptNotFound: true).ConfigureAwait(false);
+                        cleanupToken.Token, "file cleanup", attempts: 1, timeoutSeconds: 12, acceptNotFound: true).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is QuizGenerationException or OperationCanceledException or HttpRequestException)
                 {
@@ -219,7 +219,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         """;
 
     private async Task<string> GenerateJsonAsync(RemoteFile file, string key, string model, string prompt,
-        JsonElement schema, CancellationToken token)
+        JsonElement schema, string stage, CancellationToken token)
     {
         var body = JsonSerializer.Serialize(new
         {
@@ -244,7 +244,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             }
         }, JsonOptions);
         var reply = await SendAsync(() => JsonRequest(HttpMethod.Post,
-            $"{ApiOrigin}/v1beta/models/{model}:generateContent", key, body), token).ConfigureAwait(false);
+            $"{ApiOrigin}/v1beta/models/{model}:generateContent", key, body), token, stage).ConfigureAwait(false);
         try
         {
             using var json = JsonDocument.Parse(reply.Body);
@@ -288,7 +288,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             request.Headers.Add("X-Goog-Upload-Header-Content-Length", pdf.Length.ToString(CultureInfo.InvariantCulture));
             request.Headers.Add("X-Goog-Upload-Header-Content-Type", "application/pdf");
             return request;
-        }, token, timeoutSeconds: 60).ConfigureAwait(false);
+        }, token, "upload start", timeoutSeconds: 60).ConfigureAwait(false);
         if (!IsTrustedUploadUri(start.UploadUrl, out var uploadUri))
             throw new QuizGenerationException("Google returned an unexpected upload address. The PDF was not sent there. Please try again.");
 
@@ -303,7 +303,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             request.Content.Headers.ContentLength = pdf.Length;
             return request;
-        }, token, attempts: 1, timeoutSeconds: 180).ConfigureAwait(false);
+        }, token, "upload bytes", attempts: 1, timeoutSeconds: 180).ConfigureAwait(false);
         try
         {
             using var json = JsonDocument.Parse(uploaded.Body);
@@ -330,7 +330,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
                     throw new QuizGenerationException("Google returned an unsupported file-processing state. Please try again.");
                 await Task.Delay(TimeSpan.FromSeconds(2), processing.Token).ConfigureAwait(false);
                 var reply = await SendAsync(() => Request(HttpMethod.Get, $"{ApiOrigin}/v1beta/{file.Name}", key),
-                    processing.Token, timeoutSeconds: 20).ConfigureAwait(false);
+                    processing.Token, "file processing", timeoutSeconds: 20).ConfigureAwait(false);
                 using var json = JsonDocument.Parse(reply.Body);
                 var next = ReadRemoteFile(json.RootElement);
                 if (next.Name != file.Name || next.Uri != file.Uri)
@@ -345,7 +345,7 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         throw new QuizGenerationException("Google is taking too long to read the PDF. Try a smaller chapter or try again later.", isTransient: true);
     }
 
-    private async Task<ApiReply> SendAsync(Func<HttpRequestMessage> requestFactory, CancellationToken token,
+    private async Task<ApiReply> SendAsync(Func<HttpRequestMessage> requestFactory, CancellationToken token, string stage,
         int attempts = 3, int timeoutSeconds = 180, bool acceptNotFound = false)
     {
         for (var attempt = 0; attempt < attempts; attempt++)
@@ -372,7 +372,11 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
                     }
                 }
                 if (acceptNotFound && response.StatusCode == HttpStatusCode.NotFound) return new("", null);
-                if (!response.IsSuccessStatusCode) throw HttpError(response.StatusCode, serverRetryAfter);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var errorBody = await ReadErrorBodyAsync(response.Content, timeout.Token).ConfigureAwait(false);
+                    throw GeminiApiFailure.Create(response.StatusCode, serverRetryAfter, stage, errorBody);
+                }
                 // Never follow a server-supplied redirect with a provider-owned client.
                 if (response.RequestMessage?.RequestUri is { } actual && !IsGoogleOrigin(actual))
                     throw new QuizGenerationException("The API returned an unexpected destination. Please try again.");
@@ -391,17 +395,6 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         }
         throw new QuizGenerationException("Gemini is temporarily unavailable. Please try again later.", isTransient: true);
     }
-
-    private static QuizGenerationException HttpError(HttpStatusCode status, TimeSpan? retryAfter) => (int)status switch
-    {
-        400 => new("Gemini could not process this request. Check that the selected model supports PDF input and structured output, and use an unencrypted PDF of at most 50 MB and 1,000 pages."),
-        401 or 403 => new("Google rejected the API key or this project's access. If you just created the key, wait one minute and try again. Otherwise check the key's status, API restrictions, and Gemini availability for your account and region."),
-        404 => new("The selected model or uploaded PDF is no longer available. Check the model ID and try again."),
-        413 => new("The PDF exceeds Google's upload limits. Choose a smaller chapter or section."),
-        429 => new("Your Gemini quota or rate limit has been reached. Try again after your quota resets, or reduce the number of questions and review passes. The app will not switch models or enable billing.", isQuotaExceeded: true, isTransient: true, retryAfter: retryAfter),
-        >= 500 => new("Gemini is temporarily unavailable. Please try again later.", isTransient: true),
-        _ => new("Google could not complete this request. Check your Gemini project settings and try again.")
-    };
 
     private static HttpRequestMessage Request(HttpMethod method, string uri, string key)
     {
@@ -432,6 +425,30 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             output.Write(buffer, 0, read);
         }
         return Encoding.UTF8.GetString(output.GetBuffer(), 0, checked((int)output.Length));
+    }
+
+    private static async Task<string?> ReadErrorBodyAsync(HttpContent content, CancellationToken token)
+    {
+        const int limit = 16 * 1024;
+        if (content.Headers.ContentLength is > limit) return null;
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            var buffer = new byte[limit + 1];
+            var count = 0;
+            while (count < buffer.Length)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(count), token).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+            return count <= limit ? Encoding.UTF8.GetString(buffer, 0, count) : null;
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException)
+        {
+            // The HTTP code and stage remain useful even if the bounded error body cannot be read.
+            return null;
+        }
     }
 
     private static async Task<FileStream> CopyPdfAsync(Stream input, CancellationToken token)
@@ -580,6 +597,9 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         return parsed.RootElement.Clone();
     }
 
+    // Keep wire schemas structural. Large nested array/numeric bounds can exceed
+    // Gemini's grammar-state limit; ParseAnalysis/ParseQuestions/QuizValidator
+    // enforce those limits locally before any question is saved.
     private static readonly JsonElement AnalysisSchema = Schema("""
         {
           "type":"object","additionalProperties":false,
@@ -587,12 +607,12 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
             "readable":{"type":"boolean"},
             "title":{"type":"string"},
             "language":{"type":"string"},
-            "pageCount":{"type":"integer","minimum":0,"maximum":1000},
-            "topics":{"type":"array","maxItems":100,"items":{
+            "pageCount":{"type":"integer","description":"Number of physical pages in this PDF upload."},
+            "topics":{"type":"array","description":"Substantive topics; empty for non-study material.","items":{
               "type":"object","additionalProperties":false,
-              "properties":{"name":{"type":"string"},"summary":{"type":"string"},"sourcePages":{"type":"array","items":{"type":"integer","minimum":1},"maxItems":1000}},
+              "properties":{"name":{"type":"string"},"summary":{"type":"string"},"sourcePages":{"type":"array","description":"Relevant physical page positions in this upload, starting at 1.","items":{"type":"integer"}}},
               "required":["name","summary","sourcePages"]}},
-            "warnings":{"type":"array","items":{"type":"string"},"maxItems":10}
+            "warnings":{"type":"array","description":"Up to ten short limitations or cautions.","items":{"type":"string"}}
           },
           "required":["readable","title","language","pageCount","topics","warnings"]
         }
@@ -602,18 +622,18 @@ public sealed class GeminiQuizProvider : IQuizAiProvider, IDisposable
         {
           "type":"object","additionalProperties":false,
           "properties":{
-            "questions":{"type":"array","maxItems":30,"items":{
+            "questions":{"type":"array","description":"At most the requested number of supported questions.","items":{
               "type":"object","additionalProperties":false,
               "properties":{
                 "prompt":{"type":"string"},
-                "options":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"string"}},
-                "correctAnswerIndex":{"type":"integer","minimum":0,"maximum":3},
+                "options":{"type":"array","description":"Exactly four distinct answer choices.","items":{"type":"string"}},
+                "correctAnswerIndex":{"type":"integer","description":"The single correct answer's zero-based index: 0, 1, 2 or 3."},
                 "explanation":{"type":"string"},
-                "sourcePages":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"integer","minimum":1}},
+                "sourcePages":{"type":"array","description":"One to twenty supporting physical page positions, starting at 1.","items":{"type":"integer"}},
                 "evidence":{"type":"string"}
               },
               "required":["prompt","options","correctAnswerIndex","explanation","sourcePages","evidence"]}},
-            "warnings":{"type":"array","items":{"type":"string"},"maxItems":10}
+            "warnings":{"type":"array","description":"Up to ten short limitations or cautions.","items":{"type":"string"}}
           },
           "required":["questions","warnings"]
         }

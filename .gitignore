@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.keystore
+*.jks
+*.pfx
+artifacts/
+.DS_Store

@@ -1,0 +1,145 @@
+name: Build and publish Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: goal-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  AVALONIA_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  build:
+    name: Build standalone Android test APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install .NET 11
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Install the pinned Android workload
+        run: dotnet workload install android --version 11.0.101.1
+
+      - name: Install required Android SDK and Java SDK
+        run: |
+          dotnet build Goal.Android/Goal.Android.csproj \
+            -t:InstallAndroidDependencies \
+            -f net11.0-android \
+            -p:AndroidSdkDirectory="$RUNNER_TEMP/android-sdk" \
+            -p:JavaSdkDirectory="$RUNNER_TEMP/jdk" \
+            -p:AcceptAndroidSdkLicenses=True
+
+      - name: Build the shared desktop entry point
+        run: dotnet build Goal.Desktop/Goal.Desktop.csproj -c Release
+
+      - name: Build and sign the Android APK
+        run: |
+          dotnet build Goal.Android/Goal.Android.csproj \
+            -c Debug \
+            -t:SignAndroidPackage \
+            -r android-arm64 \
+            -p:EmbedAssembliesIntoApk=true \
+            -p:AndroidPackageFormats=apk \
+            -p:ApplicationVersion="$GITHUB_RUN_NUMBER" \
+            -p:ApplicationDisplayVersion="0.1.$GITHUB_RUN_NUMBER" \
+            -p:AndroidSdkDirectory="$RUNNER_TEMP/android-sdk" \
+            -p:JavaSdkDirectory="$RUNNER_TEMP/jdk"
+
+      - name: Collect and verify the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' apks < <(find Goal.Android/bin/Debug -type f -name '*-Signed.apk' -print0)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "Expected exactly one signed APK, found ${#apks[@]}." >&2
+            exit 1
+          fi
+          mkdir -p artifacts
+          cp -- "${apks[0]}" artifacts/Goal.apk
+          apksigner=$(find "$RUNNER_TEMP/android-sdk/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          test -n "$apksigner"
+          JAVA_HOME="$RUNNER_TEMP/jdk" "$apksigner" verify --verbose artifacts/Goal.apk
+          cd artifacts
+          sha256sum Goal.apk > Goal.apk.sha256
+
+      - name: Save installable APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: goal-android
+          path: |
+            artifacts/Goal.apk
+            artifacts/Goal.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  release:
+    name: Publish APK download
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Download this run's APK
+        run: |
+          gh run download "$GITHUB_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name goal-android \
+            --dir artifacts
+          cd artifacts
+          sha256sum -c Goal.apk.sha256
+
+      - name: Publish a GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="android-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ## Goal
+
+          A minimal C# and .NET 11 Android app showing **What is your goal?** on a white screen.
+
+          Download **Goal.apk** on an ARM64 Android phone running Android 7.0 or newer, then open it to install. Android may ask you to allow installation from the browser or file manager you use.
+
+          This is a standalone **Debug test build**, signed with a fresh development key. No signing key is published. Later builds can require uninstalling the previous test version before installation because the signing key changes. This app does not store user data. A persistent private signing key is needed before distributing production updates.
+          NOTES
+          release_url=$(gh release create "$tag" \
+            'artifacts/Goal.apk#Goal Android APK' \
+            artifacts/Goal.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Goal Android build $GITHUB_RUN_NUMBER" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --latest)
+          {
+            echo '## Android download'
+            echo
+            echo "[Release and installation notes]($release_url)"
+            echo
+            echo "[Download Goal.apk](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Goal.apk)"
+          } >> "$GITHUB_STEP_SUMMARY"

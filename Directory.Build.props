@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AvaloniaVersion>12.2.2</AvaloniaVersion>
+    <UseOptimizedPublish>false</UseOptimizedPublish>
+  </PropertyGroup>
+</Project>

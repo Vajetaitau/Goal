@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="Goal.UI/Goal.UI.csproj" />
+  <Project Path="Goal.Android/Goal.Android.csproj" />
+  <Project Path="Goal.Desktop/Goal.Desktop.csproj" />
+</Solution>
